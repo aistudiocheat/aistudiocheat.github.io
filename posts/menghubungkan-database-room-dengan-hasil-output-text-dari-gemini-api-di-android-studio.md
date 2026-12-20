@@ -1,88 +1,84 @@
 ---
 title: "Menghubungkan Database Room dengan Hasil Output Text dari Gemini API di Android Studio"
-date: "2026-11-09"
+date: "2026-12-20"
 excerpt: "Pelajari panduan praktis mengatasi kendala teknis saat mengembangkan, mengamankan, atau merilis aplikasi Android berbasis Google AI Studio."
 tags: ["Android", "Google AI Studio", "Gemini API", "DevOps"]
 ---
 
-Mengintegrasikan kemampuan *Generative AI* seperti Google Gemini API ke dalam aplikasi Android membuka peluang besar untuk menciptakan fitur-fitur cerdas—mulai dari asisten otomatis, pembuat ringkasan teks, hingga pembuatan konten dinamis.
+Pengembangan aplikasi Android modern kini semakin marak dengan hadirnya teknologi Generative AI. Integrasi **Gemini API** dari Google AI Studio memungkinkan aplikasi memberikan respons cerdas secara *real-time*. Namun, salah satu tantangan terbesar pengembang adalah mengelola riwayat respons tersebut agar dapat diakses secara *offline*, hemat *bandwidth*, dan memiliki performa yang responsif (*Offline-first architecture*).
 
-Namun, mengandalkan jaringan internet setiap kali pengguna ingin melihat riwayat respons AI bukanlah praktik yang efisien. Di sinilah **Room Database** berperan. Dengan menyimpan hasil *output text* Gemini API secara lokal, aplikasi Anda akan menjadi lebih cepat (*caching*), hemat kuota, hemat *rate limit* API, dan dapat diakses saat offline.
+Di sinilah **Room Database** berperan. Dengan menyimpan hasil output teks dari Gemini API ke dalam database lokal Room, pengguna dapat melihat kembali riwayat interaksi AI tanpa perlu melakukan pemanggilan ulang (*re-fetching*) ke endpoint Gemini.
 
-Artikel ini akan membimbing Anda secara teknis dan mendalam untuk menghubungkan **Gemini API** dengan **Room Database** menggunakan Kotlin dan pola Clean Architecture di Android Studio.
+Artikel ini akan membahas panduan teknis mendalam mengenai cara menghubungkan Gemini API dengan Room Database di Android Studio menggunakan Kotlin, Coroutines, dan arsitektur Repository.
 
 ---
 
-## Prerequisites dan Konfigurasi Dependency
+## 1. Konfigurasi Dependensi Proyek
 
-Sebelum mulai menulis kode, pastikan Anda telah menyertakan dependensi yang dibutuhkan di file `build.gradle.kts` (Module :app).
+Langkah pertama adalah menambahkan library yang dibutuhkan pada file `build.gradle.kts` (Module :app). Kita membutuhkan SDK Gemini AI, Room Database, dan Kotlin Coroutines.
 
 ```kotlin
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
-    id("kotlin-kapt") // Atau KSP jika menggunakan KSP
+    id("com.google.devtools.ksp") // KSP untuk annotation processor Room
+}
+
+android {
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.example.geminiroomintegration"
+        minSdk = 24
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0"
+
+        // Mengambil API Key dari local.properties untuk keamanan
+        val apiKey = project.findProperty("GEMINI_API_KEY") ?: ""
+        buildConfigField("String", "GEMINI_API_KEY", "\"$apiKey\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
 }
 
 dependencies {
-    // Google AI SDK untuk Android
+    // Gemini AI SDK
     implementation("com.google.ai.client.generativeai:generativeai:0.9.0")
 
     // Room Database
     val roomVersion = "2.6.1"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
-    kapt("androidx.room:room-compiler:$roomVersion")
+    ksp("androidx.room:room-compiler:$roomVersion")
 
     // Coroutines & Lifecycle
-    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.0")
 }
 ```
 
----
-
-## Langkah 1: Amankan API Key Gemini
-
-Jangan pernah memasukkan *API Key* secara langsung (*hardcode*) di dalam kode Kotlin Anda. Gunakan `local.properties` untuk menjaga kerahasiaannya.
-
-Tambahkan kunci di `local.properties`:
-```properties
-GEMINI_API_KEY=AIzaSyYourSecretKeyHere...
-```
-
-Konfigurasi di `build.gradle.kts`:
-```kotlin
-android {
-    ...
-    defaultConfig {
-        ...
-        val properties = java.util.Properties()
-        properties.load(project.rootProject.file("local.properties").inputStream())
-        buildConfigField("STRING", "GEMINI_API_KEY", "\"${properties.getProperty("GEMINI_API_KEY")}\"")
-    }
-    buildFeatures {
-        buildConfig = true
-    }
-}
-```
+Pastikan Anda telah menambahkan `GEMINI_API_KEY=AIzaSy...` di dalam file `local.properties` proyek Anda.
 
 ---
 
-## Langkah 2: Merancang Database Room (Entity & DAO)
+## 2. Membuat Structure Data Layer (Room Entity, DAO, Database)
 
-Buat struktur tabel untuk menyimpan riwayat *prompt* pengiklan/pengguna beserta respons teks dari Gemini API.
+Setelah dependensi terkonfigurasi, buat komponen Room untuk menyimpan teks hasil output dari Gemini API.
 
-### 1. Entity: `GeminiHistoryEntity.kt`
+### A. Entity (`PromptEntity.kt`)
+Entity ini merepresentasikan tabel database yang menyimpan *prompt* pengguna, respons teks dari Gemini, dan waktu pembuatan.
 
 ```kotlin
-package com.example.airoomapp.data.local
+package com.example.geminiroomintegration.data.local
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "gemini_history")
-data class GeminiHistoryEntity(
+data class PromptEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
     val prompt: String,
@@ -91,10 +87,11 @@ data class GeminiHistoryEntity(
 )
 ```
 
-### 2. DAO: `GeminiDao.kt`
+### B. DAO (`PromptDao.kt`)
+DAO (*Data Access Object*) menangani perintah SQL menggunakan fungsi Kotlin `Flow` agar UI terbarui secara otomatis saat ada data baru.
 
 ```kotlin
-package com.example.airoomapp.data.local
+package com.example.geminiroomintegration.data.local
 
 import androidx.room.Dao
 import androidx.room.Insert
@@ -103,138 +100,151 @@ import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
 @Dao
-interface GeminiDao {
+interface PromptDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertHistory(history: GeminiHistoryEntity)
+    suspend fun insertPrompt(promptEntity: PromptEntity)
 
     @Query("SELECT * FROM gemini_history ORDER BY timestamp DESC")
-    fun getAllHistory(): Flow<List<GeminiHistoryEntity>>
-
-    @Query("DELETE FROM gemini_history")
-    suspend fun clearAllHistory()
+    fun getAllHistory(): Flow<List<PromptEntity>>
 }
 ```
 
-### 3. Database: `AppDatabase.kt`
+### C. Database Class (`AppDatabase.kt`)
 
 ```kotlin
-package com.example.airoomapp.data.local
+package com.example.geminiroomintegration.data.local
 
 import androidx.room.Database
 import androidx.room.RoomDatabase
 
-@Database(entities = [GeminiHistoryEntity::class], version = 1, exportSchema = false)
+@Database(entities = [PromptEntity::class], version = 1, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
-    abstract fun geminiDao(): GeminiDao
+    abstract fun promptDao(): PromptDao
 }
 ```
 
 ---
 
-## Langkah 3: Membuat Repository Layer Integration
+## 3. Integrasi SDK Gemini API dan Repository
 
-Repository bertugas mengambil data dari Gemini API, lalu secara otomatis menyimpannya ke dalam Room Database sebelum diteruskan ke UI.
+Selanjutnya, buat alur pengolahan data. *Repository* akan memanggil Gemini API, mengambil respons teks, lalu memasukkannya ke database Room.
+
+### A. Network Data Source (Gemini Integration)
+Buat *wrapper* untuk memanggil SDK Gemini (`GenerativeModel`).
 
 ```kotlin
-package com.example.airoomapp.data.repository
+package com.example.geminiroomintegration.data.remote
 
-import com.example.airoomapp.BuildConfig
-import com.example.airoomapp.data.local.GeminiDao
-import com.example.airoomapp.data.local.GeminiHistoryEntity
+import com.example.geminiroomintegration.BuildConfig
 import com.google.ai.client.generativeai.GenerativeModel
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-class GeminiRepository(private val geminiDao: GeminiDao) {
-
-    // Inisialisasi Model Gemini Pro
+class GeminiApiSource {
     private val generativeModel = GenerativeModel(
         modelName = "gemini-1.5-flash",
         apiKey = BuildConfig.GEMINI_API_KEY
     )
 
-    // Ambil data lokal dari Room
-    val historyList: Flow<List<GeminiHistoryEntity>> = geminiDao.getAllHistory()
+    suspend fun generateText(promptText: String): String = withContext(Dispatchers.IO) {
+        val response = generativeModel.generateContent(promptText)
+        return@withContext response.text ?: "Tidak ada respons dari Gemini."
+    }
+}
+```
 
-    // Fungsi untuk memanggil API Gemini sekaligus menyimpan hasilnya ke Room
-    suspend fun generateAndSaveResponse(promptText: String): Result<String> {
-        return try {
-            // 1. Panggil Gemini API
-            val response = generativeModel.generateContent(promptText)
-            val resultText = response.text ?: "Tidak ada respons dari AI."
+### B. Repository Layer (`GeminiRepository.kt`)
+Repository menggabungkan panggilan network dan lokal.
 
-            // 2. Simpan Hasilnya ke Room Database
-            val entity = GeminiHistoryEntity(
-                prompt = promptText,
-                responseText = resultText
-            )
-            geminiDao.insertHistory(entity)
+```kotlin
+package com.example.geminiroomintegration.data
 
-            Result.success(resultText)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
+import com.example.geminiroomintegration.data.local.PromptDao
+import com.example.geminiroomintegration.data.local.PromptEntity
+import com.example.geminiroomintegration.data.remote.GeminiApiSource
+import kotlinx.coroutines.flow.Flow
+
+class GeminiRepository(
+    private val apiSource: GeminiApiSource,
+    private val promptDao: PromptDao
+) {
+    val allHistory: Flow<List<PromptEntity>> = promptDao.getAllHistory()
+
+    suspend fun askGeminiAndSave(userPrompt: String) {
+        // 1. Panggil Gemini API
+        val outputText = apiSource.generateText(userPrompt)
+        
+        // 2. Simpan hasil ke Room DB
+        val entity = PromptEntity(
+            prompt = userPrompt,
+            responseText = outputText
+        )
+        promptDao.insertPrompt(entity)
     }
 }
 ```
 
 ---
 
-## Langkah 4: Menghubungkan ViewModel dengan UI
+## 4. Eksekusi dari ViewModel
 
-ViewModel bertugas mengeksekusi *coroutine* dan memantau status loading, sukses, atau error.
+ViewModel digunakan untuk menjaga status UI tetap konsisten dan menjalankan Coroutine di `viewModelScope`.
 
 ```kotlin
-package com.example.airoomapp.ui
+package com.example.geminiroomintegration.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.airoomapp.data.repository.GeminiRepository
-import kotlinx.coroutines.flow.MutableStateFlow
+import com.example.geminiroomintegration.data.GeminiRepository
+import com.example.geminiroomintegration.data.local.PromptEntity
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-class GeminiViewModel(private val repository: GeminiRepository) : ViewModel() {
+class MainViewModel(private val repository: GeminiRepository) : ViewModel() {
 
-    private val _uiState = MutableStateFlow<UiState>(UiState.Idle)
-    val uiState: StateFlow<UiState> = _uiState
+    val historyState: StateFlow<List<PromptEntity>> = repository.allHistory
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
 
-    val history = repository.historyList
-
-    fun askGemini(prompt: String) {
+    fun sendPrompt(prompt: String) {
         if (prompt.isBlank()) return
-
+        
         viewModelScope.launch {
-            _uiState.value = UiState.Loading
-            val result = repository.generateAndSaveResponse(prompt)
-            
-            result.onSuccess {
-                _uiState.value = UiState.Success(it)
-            }.onFailure { error ->
-                _uiState.value = UiState.Error(error.localizedMessage ?: "Terjadi kesalahan")
+            try {
+                repository.askGeminiAndSave(prompt)
+            } catch (e: Exception) {
+                // Penanganan Error (Timeout, Network Error, dll)
+                e.printStackTrace()
             }
         }
     }
 }
-
-sealed interface UiState {
-    object Idle : UiState
-    object Loading : UiState
-    data class Success(val response: String) : UiState
-    data class Error(val message: String) : UiState
-}
 ```
 
 ---
 
-## Tantangan Sebenarnya: Dari Prototype Google AI Studio ke Production App
+## Kompleksitas Implementasi Produksi (Agitasi Masalah)
 
-Membuat alur sederhana seperti tutorial di atas saat fase *prototyping* memang terlihat mudah. Namun, membawa integrasi Google AI Studio dan Room Database ke tahap **Production Ready** (Siap Rilis ke Play Store) adalah cerita yang sangat berbeda.
+Mengimplementasikan contoh kode sederhana di atas dalam skala lokal *development* relatif mudah. Namun, membawa integrasi Google AI Studio dan Room Database ke tahap **versi produksi (Production-Ready)** menyimppan tantangan teknis yang jauh lebih rumit, terutama bagi pemula atau tim kecil.
 
-Banyak pengembang pemula dan tim enterprise mengalami kendala serius saat memasuki tahap ini, seperti:
+Beberapa kendala DevOps dan arsitektur yang sering muncul di lapangan meliputi:
 
-1. **Keamanan API Key yang Rentan**: Menyimpan API Key di `local.properties` saja tidak cukup aman dari serangan *reverse engineering* (seperti Decompiling APK menggunakan APKTool/JADX). Di tingkat produksi, API Key harus dikelola via *Proxy Server*, Firebase App Check, atau dienkripsi via NDK (Native C++ code).
-2. **Manajemen Rate Limit & Robust Error Handling**: Gemini API memiliki batasan kuota (*QuotaExceededException*, HTTP 429). Jika tidak ditangani dengan mekanisme *retry backoff* dan manajemen *state* Room yang matang, aplikasi Anda akan sering *crash* atau *blank screen*.
-3. **Database Migration & Schema Evolution**: Saat fitur AI Anda berkembang (misalnya ingin menyimpan jumlah *tokens*, *model version*, atau gambar input *multimodal*), mengubah skema Room tanpa strategi *Migration* yang benar akan menyebabkan *App Crash* massal pada jutaan pengguna (*IllegalStateException*).
-4. **DevOps & Automasi Build (CI/CD)**: Pengujian otomatis (*unit test* pada DAO dan Repository), penanganan ProGuard/R8 Obfuscation agar *SDK Generative AI* tidak terhapus saat *minifyEnabled = true*, hingga otomatisasi penerbitan AAB ke Play Console.
+1. **Keamanan API Key yang Rentan Leak:** Menyimpan API Key dalam `BuildConfig` atau `local.properties` tetap memiliki risiko mengalami *reverse-engineering* melalui teknik *decompiling* APK jika tidak menggunakan teknik *obfuscation* tingkat lanjut (seperti NDK C++ wrapper atau Proxy API Gateway).
+2. **Manajemen Data & Schema Migration Room:** Ketika struktur database aplikasi perlu diperbarui di versi rilis mendatang, pengelolaan *Room Auto-Migration* yang salah dapat menyebabkan crash massal (*IllegalStateException*) bagi pengguna lama.
+3. **Optimasi Latensi & Offline Synchronization:** Penanganan kegagalan jaringan saat panggilan Gemini sedang berjalan, manajemen pembatasan *rate-limit* kuota token dari Google AI Studio, hingga penanganan konflik sinkronisasi data lokal-cloud membutuhkan arsitektur *background process* (seperti WorkManager) yang kompleks.
+4. **CI/CD & Testing Pipelines:** Menyiapkan alur pengujian otomatis (Unit Test, Integration Test) yang melibatkan mocking SDK Gemini API dan pengujian database Room dalam pipeline *Continuous Integration* memerlukan konfigurasi infrastruktur DevOps yang membutuhkan keahlian khusus.
 
-Mengonfigurasi keseluruhan *pipeline* DevOps Android, arsitektur yang *scalable*, serta enkripsi tingkat tinggi ini sering kali menguras waktu dan tenaga yang tidak sedikit. Jika tidak ditangani oleh praktisi yang berpengalaman, celah keamanan dan kendala performa dapat berdampak buruk pada reputasi aplikasi Anda di mata pengguna.
+Tanpa penanganan arsitektur dan praktik DevOps yang matang, aplikasi berbasis AI berisiko tinggi mengalami kebocoran API Key yang mahal, *crash* yang merusak *user experience*, hingga penolakan saat dipublikasikan ke Google Play Store.
+
+---
+
+## Kesimpulan
+
+Menghubungkan Room Database dengan hasil output teks Gemini API memungkinkan aplikasi Android bekerja secara fleksibel dengan model *offline-first*. Integrasi ini tidak hanya meningkatkan responsivitas aplikasi tetapi juga menghemat penggunaan kuota jaringan pengguna.
+
+Dengan menerapkan pemisahan layer data yang jelas (Entity, DAO, Repository, ViewModel), Anda dapat membangun arsitektur aplikasi AI yang rapi, *scalable*, dan siap untuk dikembangkan lebih jauh.
